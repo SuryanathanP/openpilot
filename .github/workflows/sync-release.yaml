@@ -1,0 +1,63 @@
+name: sync rav4-long
+
+# Mirrors commaai/openpilot release-mici to rav4-long, unmodified.
+on:
+  schedule:
+    - cron: '23 9 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Branch to update
+        default: rav4-long
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency: sync-release
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ inputs.target || 'rav4-long' }}
+      SOURCE_URL: https://github.com/commaai/openpilot.git
+      SOURCE: release-mici
+    steps:
+      - name: Mirror release
+        run: |
+          set -euo pipefail
+          git check-ref-format --branch "$TARGET"
+          git init -q repo && cd repo
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          gh auth setup-git
+
+          new=$(git ls-remote --exit-code "$SOURCE_URL" "refs/heads/$SOURCE" | cut -f1)
+          old=$(git ls-remote origin "refs/heads/$TARGET" | cut -f1)
+          echo "release: $new"
+          echo "$TARGET: ${old:-none}"
+          if [ "$new" = "$old" ]; then
+            echo "Already up to date." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # comma publishes each release as one commit with no parent. A parent
+          # means someone added commits here, so stop instead of erasing them.
+          if [ -n "$old" ]; then
+            git fetch -q --depth=1 --filter=blob:none origin "$old"
+            if git cat-file commit "$old" | sed '/^$/q' | grep -q '^parent '; then
+              echo "::error::$TARGET has its own commits; not overwriting them."
+              exit 1
+            fi
+          fi
+
+          git fetch -q --depth=1 "$SOURCE_URL" "$new"
+          git push --force-with-lease="refs/heads/$TARGET:$old" origin "$new:refs/heads/$TARGET"
+          echo "Updated $TARGET to $new" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # GitHub pauses schedules after 60 days without repository activity.
+      - name: Keep schedule active
+        if: always()
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-release.yaml/enable"
